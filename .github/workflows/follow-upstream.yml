@@ -1,0 +1,231 @@
+name: Follow official releases
+
+# Keeps this fork's app updating without losing its own changes (album downloads).
+#
+# Once a day it asks SimoHypers/limusic for its newest release. If this fork has no release with
+# that tag yet, it merges the official tag into this fork's master, builds a signed Windows
+# installer, and publishes it here with a latest.json. The app's updater reads this fork's
+# latest.json (tauri.conf.json), signed with this fork's own key, so installs move to the new
+# official version with the fork's changes still in.
+#
+# If the merge conflicts, the run fails and GitHub emails you; nothing is published until it's fixed.
+#
+# Needs one repo secret (Settings ▸ Secrets and variables ▸ Actions):
+#   TAURI_SIGNING_PRIVATE_KEY   contents of the private key file made for this fork (no password)
+#
+# Run it by hand from Actions ▸ Follow official releases ▸ Run workflow. `force` rebuilds and
+# replaces a release that already exists.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if this fork already has a release for the newest official tag
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: follow-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: SimoHypers/limusic
+  MPV_DEV_URL: https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z
+  MPV_DEV_SHA256: af708edcdf6ed12ac7b2bb31b4cbeba0bf7d4eef345a715ef5de782c0ddd6671
+  MPV_DIR: ${{ github.workspace }}\.libmpv
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Newest official release
+        id: rel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$(gh api "repos/$UPSTREAM/releases?per_page=1" --jq '.[0].tag_name')"
+          [ -n "$TAG" ] || { echo "::error::could not read the official releases"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already have $TAG, nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Building $TAG with this fork's changes."
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.rel.outputs.skip != 'true'
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge the official release into this fork
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.rel.outputs.tag }}"
+          git config user.name "follow-upstream"
+          git config user.email "follow-upstream@users.noreply.github.com"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$TAG:refs/tags/upstream/$TAG"
+          if ! git merge --no-edit "upstream/$TAG"; then
+            echo "::error::merging official $TAG into this fork conflicts in: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            exit 1
+          fi
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          [ "v$VERSION" = "$TAG" ] || echo "::warning::tauri.conf.json says $VERSION, tag is $TAG"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Bake in the player-cipher registry
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: |
+          FARADAY=https://raw.githubusercontent.com/MetrolistGroup/faraday/master/registry/player_configs.json
+          ZEMER=https://raw.githubusercontent.com/ZemerTeam/zemer-cipher/master/library/src/main/assets/player_configs.json
+          tmp="$(mktemp)"
+          for url in "$FARADAY" "$ZEMER"; do
+            if curl -fsSL --max-time 30 "$url" -o "$tmp" \
+               && jq -e '(.players | objects | length) > 0' "$tmp" >/dev/null 2>&1; then
+              cp "$tmp" src-tauri/cipher_configs.json
+              exit 0
+            fi
+          done
+          echo "::warning::no player-cipher registry reachable; the app fetches it at runtime"
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: steps.rel.outputs.skip != 'true'
+        with:
+          version: 10
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.rel.outputs.skip != 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Frontend deps
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: cd ui && pnpm install --frozen-lockfile
+
+      - name: Rust (MSVC)
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: rustup default stable-msvc
+
+      - name: Resolve RUSTFLAGS (linker + libmpv link path)
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS="-L native=${{ github.workspace }}\.libmpv"
+          SYSROOT="$(rustc --print sysroot | tr '\\' '/')"
+          RUST_LLD="$SYSROOT/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+          if [ -f "$RUST_LLD" ]; then
+            FLAGS="$FLAGS -C linker-flavor=lld-link -C linker=$RUST_LLD"
+          fi
+          echo "RUSTFLAGS=$FLAGS" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.rel.outputs.skip != 'true'
+        with:
+          workspaces: . -> target
+
+      - name: Tauri CLI
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        run: npm install -g "@tauri-apps/cli@2.11.5"
+
+      - name: Build the libmpv import library
+        if: steps.rel.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "$env:MPV_DIR" | Out-Null
+          curl.exe -fsSL -o "$env:MPV_DIR\mpv-dev.7z" "$env:MPV_DEV_URL"
+          if ((Get-FileHash "$env:MPV_DIR\mpv-dev.7z" -Algorithm SHA256).Hash -ne $env:MPV_DEV_SHA256) { throw "mpv-dev.7z does not match MPV_DEV_SHA256" }
+          7z x "$env:MPV_DIR\mpv-dev.7z" -o"$env:MPV_DIR" -y | Out-Null
+          if (-not (Test-Path "$env:MPV_DIR\libmpv-2.dll")) { throw "libmpv-2.dll not found" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Set-Location "$env:MPV_DIR"
+          $names = & dumpbin /exports libmpv-2.dll |
+            Select-String -Pattern '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\w+)' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if ($names.Count -lt 50) { throw "parsed only $($names.Count) exports" }
+          @("EXPORTS") + ($names | ForEach-Object { "    $_" }) | Set-Content -Path mpv.def -Encoding ascii
+          & lib /def:mpv.def /name:libmpv-2.dll /out:mpv.lib /machine:x64
+          if (-not (Test-Path "$env:MPV_DIR\mpv.lib")) { throw "lib.exe did not produce mpv.lib" }
+          Copy-Item "$env:MPV_DIR\libmpv-2.dll" "$env:GITHUB_WORKSPACE\src-tauri\libmpv-2.dll" -Force
+
+      - name: VC++ runtime (bundled)
+        if: steps.rel.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $msvc = Join-Path $vs "VC\Redist\MSVC"
+          $defaultTxt = Join-Path $vs "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
+          if (Test-Path $defaultTxt) { $redistVersion = (Get-Content -Raw $defaultTxt).Trim() }
+          else { $redistVersion = (Get-ChildItem -Path $msvc -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name }
+          $crt = Get-ChildItem -Directory -Path (Join-Path $msvc "$redistVersion\x64") -Filter 'Microsoft.VC*.CRT' | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $crt) { throw "no CRT folder found" }
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\src-tauri\vcruntime" | Out-Null
+          foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')) {
+            Copy-Item (Join-Path $crt.FullName $dll) -Destination "$env:GITHUB_WORKSPACE\src-tauri\vcruntime\$dll" -Force
+          }
+
+      - name: Build + sign the installer
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+          (cd ui && pnpm build)
+          tauri build --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Publish the release + latest.json
+        if: steps.rel.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.rel.outputs.tag }}"
+          EXE="$(ls target/release/bundle/nsis/*-setup.exe | head -1)"
+          SIG="$EXE.sig"
+          [ -f "$EXE" ] && [ -f "$SIG" ] || { echo "::error::installer or .sig missing"; find target/release/bundle -maxdepth 2; exit 1; }
+          NAME="$(basename "$EXE")"
+          jq -n --arg v "$VERSION" --arg sig "$(cat "$SIG")" \
+                --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME" \
+                --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                '{version: $v, notes: "Official \($v) with album downloads.", pub_date: $date,
+                  platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' > latest.json
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target master --latest \
+            --title "$TAG with album downloads" \
+            --notes "Official LiMusic $TAG ([changes](https://github.com/$UPSTREAM/releases/tag/$TAG)), plus this fork's album downloads." \
+            "$EXE" "$SIG" latest.json

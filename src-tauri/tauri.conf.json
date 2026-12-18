@@ -76,9 +76,9 @@
     },
     "updater": {
       "endpoints": [
-        "https://github.com/SimoHypers/limusic/releases/latest/download/latest.json"
+        "https://github.com/A-Kill91/limusic/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk0MENDMzA1NUFGMDI0NTQKUldSVUpQQmFCY01NbENPbW9XOTRvVU9YQ2lCQytOU2RyeDhHNFhkWHlNc1dITkFmbkd1ZTBlM1gK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFMTlCQkQxNENDNEMxOEYKUldTUHdjUk0wYnNaN2krTTNHTUJldVN4Ui8yaHB6aStnRDhPb2Q0anRjeDE3V0E4Vmxvem1ia04K",
       "windows": {
         "installMode": "passive"
       }
