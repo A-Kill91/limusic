@@ -33,9 +33,9 @@ const SCAN_VERSION_SETTING: &str = "local_scan_version";
 
 /// Extensions we pick up. Playback itself is mpv, which decodes far more than this — the list is
 /// only about what a music folder plausibly holds, so a scan doesn't try to probe every stray file.
-const AUDIO_EXT: [&str; 15] = [
+const AUDIO_EXT: [&str; 16] = [
     "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape",
-    "wv", "mka",
+    "wv", "mka", "webm",
 ];
 /// Cover images sitting next to the tracks, in preference order (used when nothing is embedded).
 const COVER_FILES: [&str; 6] =
@@ -293,6 +293,44 @@ fn split_filename(stem: &str) -> (Option<String>, String) {
         }
         _ => (None, stem.to_string()),
     }
+}
+
+/// What a downloaded album track is, as the downloader knows it (download.rs).
+pub struct DownloadedTrack<'a> {
+    pub path: &'a Path,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub album_artist: &'a str,
+    pub track_no: i64,
+    pub duration_secs: i64,
+    pub cover: Option<String>,
+}
+
+/// Put a freshly downloaded file straight into the library with the metadata YouTube gave it. The
+/// row carries the file's real mtime, so the next scan sees it unchanged and keeps these values
+/// instead of re-reading the file: a WebM/Opus download can't hold tags lofty reads.
+pub fn register_download(db: &Db, t: &DownloadedTrack<'_>) {
+    let path = t.path.to_string_lossy().to_string();
+    let row = LocalTrack {
+        album_key: tagged_album_key(t.album, Some(t.album_artist), t.path.parent()),
+        path,
+        title: t.title.to_owned(),
+        artist: t.artist.to_owned(),
+        album: t.album.to_owned(),
+        album_artist: Some(t.album_artist.to_owned()),
+        track_no: t.track_no,
+        disc_no: 0,
+        duration_secs: t.duration_secs,
+        cover: t.cover.clone(),
+        mtime: mtime_of(t.path),
+    };
+    db.put_local_tracks(&[row]);
+}
+
+/// The browseId the Local tab gives an album downloaded under these names.
+pub fn downloaded_album_id(album: &str, album_artist: &str) -> String {
+    format!("{ALBUM_PREFIX}{}", album_key(album_artist, album))
 }
 
 /// Forget a single file the moment it turns out to be gone (a play attempt found nothing there).

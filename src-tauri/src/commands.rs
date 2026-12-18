@@ -2871,6 +2871,35 @@ pub async fn get_local_library(state: St<'_>) -> Result<crate::local::LocalLibra
     scan_local(&state).await
 }
 
+/// Download an album's tracks into the Local library (download.rs). Returns at once; progress
+/// arrives as `album-download` events.
+#[tauri::command]
+pub async fn download_album(
+    state: St<'_>,
+    id: String,
+    title: String,
+    artist: String,
+    thumbnail: Option<String>,
+    year: Option<String>,
+    items: Vec<SongItem>,
+) -> Result<(), String> {
+    let items: Vec<SongItem> =
+        items.into_iter().filter(|i| !crate::local::is_local_song(&i.video_id)).collect();
+    if items.is_empty() {
+        return Err("Nothing to download".into());
+    }
+    crate::download::start(
+        state.inner().clone(),
+        crate::download::AlbumRequest { id, title, artist, thumbnail, year, items },
+    )
+}
+
+/// The download running for album `id`, if any.
+#[tauri::command]
+pub async fn album_download_status(id: String) -> Result<Option<crate::download::Progress>, String> {
+    Ok(crate::download::status(&id))
+}
+
 #[tauri::command]
 pub async fn add_local_folder(
     state: St<'_>,

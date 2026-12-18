@@ -1040,6 +1040,31 @@ export const addLocalFolder = (path: string) => invoke<LocalLibrary>('add_local_
 export const removeLocalFolder = (path: string) =>
 	invoke<LocalLibrary>('remove_local_folder', { path });
 
+// --- album downloads (download.rs) -----------------------------------------------------------
+/** A running album download. `localId` is the Local tab's album once it finished. */
+export interface AlbumDownload {
+	id: string;
+	done: number;
+	failed: number;
+	total: number;
+	current?: string | null;
+	finished: boolean;
+	localId?: string | null;
+	folder?: string | null;
+}
+export const downloadAlbum = (a: {
+	id: string;
+	title: string;
+	artist: string;
+	thumbnail?: string | null;
+	year?: string | null;
+	items: SongItem[];
+}) => invoke<void>('download_album', a);
+export const albumDownloadStatus = (id: string) =>
+	invoke<AlbumDownload | null>('album_download_status', { id });
+export const onAlbumDownload = (cb: (p: AlbumDownload) => void): Promise<UnlistenFn> =>
+	listen<AlbumDownload>('album-download', (e) => cb(e.payload));
+
 // --- blocked artists (blocked.rs, plan 046) ---------------------------------------------------
 /** One entry in the block list. `id` is the channel browseId when the blocked row linked one. */
 export interface BlockedArtist {

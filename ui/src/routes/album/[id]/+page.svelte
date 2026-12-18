@@ -14,6 +14,8 @@
         Share08Icon,
         BookmarkAdd02Icon,
         BookmarkCheck02Icon,
+        Download04Icon,
+        Tick02Icon,
     } from "@hugeicons/core-free-icons";
     import TrackRow from "$lib/components/TrackRow.svelte";
     import TrackColumns, { chosen } from "$lib/components/TrackColumns.svelte";
@@ -215,6 +217,56 @@
         }
     }
 
+    // Album download (download.rs): saves every track into the Local library so it plays offline.
+    // The backend runs it in the background; this page only mirrors its progress events, so
+    // leaving and coming back mid-download picks the bar up again.
+    let download = $state<api.AlbumDownload | null>(null);
+    const downloading = $derived(!!download && !download.finished);
+
+    $effect(() => {
+        const aid = id;
+        download = null;
+        if (!aid || api.isLocalId(aid)) return;
+        api.albumDownloadStatus(aid).then((p) => {
+            if (aid === id && p) download = p;
+        });
+        const un = api.onAlbumDownload((p) => {
+            if (p.id !== id) return;
+            download = p;
+            if (!p.finished) return;
+            if (p.done === 0) toast.error("Download failed");
+            else if (p.failed > 0)
+                toast.error(`Downloaded ${p.done} of ${p.total} tracks — ${p.failed} failed`);
+            else toast.success(`Downloaded ${p.done} tracks to your Local library`);
+        });
+        return () => un.then((f) => f());
+    });
+
+    async function startDownload() {
+        const a = album;
+        if (!a?.items.length || downloading) return;
+        menuOpen = false;
+        const year = a.subtitle?.match(/\b(\d{4})\b/)?.[1] ?? a.items[0]?.year ?? null;
+        download = { id, done: 0, failed: 0, total: a.items.length, finished: false };
+        try {
+            await api.downloadAlbum({
+                id,
+                title: a.title ?? "Album",
+                artist: a.artist ?? a.items[0]?.artists ?? "Unknown artist",
+                thumbnail: a.thumbnail ?? null,
+                year,
+                items: a.items,
+            });
+        } catch (e) {
+            download = null;
+            toast.error(String(e));
+        }
+    }
+
+    function openDownloaded() {
+        if (download?.localId) goto(`/album/${encodeURIComponent(download.localId)}`);
+    }
+
     function queue(next: boolean) {
         if (!album?.items.length) return;
         menuOpen = false;
@@ -383,6 +435,30 @@
                         />
                         {inLibrary ? t("library.in_library") : t("library.save_to_library")}
                     </button>
+                    {#if download?.finished && download.localId}
+                        <button
+                            class="flex cursor-pointer items-center gap-2 rounded-full border border-primary px-5 py-2.5 text-sm font-semibold text-primary transition hover:bg-accent/10"
+                            onclick={openDownloaded}
+                            title={download.folder ?? undefined}
+                        >
+                            <HugeiconsIcon icon={Tick02Icon} class="h-4 w-4" />
+                            Downloaded
+                        </button>
+                    {:else}
+                        <button
+                            class="flex cursor-pointer items-center gap-2 rounded-full border px-5 py-2.5 text-sm font-semibold transition hover:bg-accent/10 disabled:opacity-70"
+                            onclick={startDownload}
+                            disabled={downloading || !album.items.length}
+                            title={downloading && download?.current ? download.current : undefined}
+                        >
+                            <HugeiconsIcon icon={Download04Icon} class="h-4 w-4" />
+                            {#if downloading && download}
+                                Downloading {Math.min(download.done + download.failed + 1, download.total)}/{download.total}
+                            {:else}
+                                Download
+                            {/if}
+                        </button>
+                    {/if}
                 {/if}
                 <TrackSelectButton
                     {selection}
