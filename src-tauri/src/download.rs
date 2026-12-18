@@ -1,12 +1,14 @@
 //! Album downloads: save an album's tracks to disk so they play offline.
 //!
-//! Nothing new on the playback side. Each track is resolved exactly as playback resolves it
-//! (`AppState::resolve`), fetched in the same bounded range requests the audio proxy uses (an
+//! Nothing new on the playback side. Each track is resolved by the same client chain playback uses
+//! (`AppState::resolve_for_download`), fetched in the same bounded range requests the audio proxy uses (an
 //! open-ended GET is throttled to roughly realtime, see audioproxy.rs), and written into a folder
 //! the Local tab watches. From then on it is an ordinary local file: `LOCAL:<path>`, no network.
 //!
-//! Layout: `<Music>/LiMusic/<Album artist>/<Album>/<NN> <Title>.<ext>` plus `cover.jpg`.
-//! MP4/AAC files get real tags (lofty); WebM/Opus can't hold tags lofty writes, so every file's
+//! Layout: `<Music>/LiMusic/<Album artist>/<Album>/<NN> <Title>.m4a` plus `cover.jpg`.
+//! Downloads ask YouTube for its AAC stream (`AudioQuality::Mp4`), saved as-is with no re-encode,
+//! and tagged with lofty (title, artist, album, track, year, cover). A track YouTube offers no AAC
+//! for falls back to its Opus/WebM stream, which can't hold tags lofty writes, so every file's
 //! metadata also goes straight into the library table (`local::register_download`).
 
 use std::collections::HashMap;
@@ -15,8 +17,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use innertube::SongItem;
 use serde::Serialize;
-use tauri::{Emitter, Manager};
 use std::io::Write;
+use tauri::{Emitter, Manager};
 
 use crate::state::AppState;
 
@@ -156,7 +158,8 @@ async fn run(state: &Arc<AppState>, req: AlbumRequest) -> Progress {
         let stem = format!("{:0width$} {}", track_no, safe_name(&item.title), width = width);
         match download_track(state, item, &album_dir, &stem).await {
             Ok((path, is_mp4)) => {
-                let duration_secs = crate::state::parse_duration_ms(item.duration.as_deref()) / 1000;
+                let duration_secs =
+                    crate::state::parse_duration_ms(item.duration.as_deref()) / 1000;
                 if is_mp4 {
                     let _ = write_tags(&path, item, &req, track_no, cover_bytes.as_deref());
                 }
@@ -212,17 +215,16 @@ async fn download_track(
     dir: &Path,
     stem: &str,
 ) -> Result<(PathBuf, bool), String> {
-    // Already there from an earlier run: keep it.
-    for ext in ["m4a", "webm"] {
-        let existing = dir.join(format!("{stem}.{ext}"));
-        if existing.exists() {
-            return Ok((existing, ext == "m4a"));
-        }
+    // Already there as .m4a from an earlier run: keep it. An older .webm is fetched again as AAC.
+    let existing = dir.join(format!("{stem}.m4a"));
+    if existing.exists() {
+        return Ok((existing, true));
     }
+    let old_webm = dir.join(format!("{stem}.webm"));
 
-    let duration_secs = crate::state::parse_duration_ms(item.duration.as_deref()) / 1000;
+    // AAC where YouTube has it, so the file is a real .m4a that takes tags.
     let data = state
-        .resolve(&item.video_id, item.is_upload, duration_secs)
+        .resolve_for_download(&item.video_id, item.is_upload)
         .await
         .map_err(|e| e.to_string())?;
     if data.live {
@@ -238,10 +240,19 @@ async fn download_track(
             return Err(e);
         }
     };
+    // The resolver's last resort on some networks is an HLS playlist (#802), which is a list of
+    // segments, not a file.
+    if content_type.as_deref().is_some_and(|c| c.contains("mpegurl")) {
+        let _ = std::fs::remove_file(&part);
+        return Err("only a segmented stream was available".into());
+    }
     let is_mp4 = content_type.as_deref().is_some_and(|c| c.contains("mp4"))
         || matches!(data.itag, 139 | 140 | 141 | 256 | 258);
     let final_path = dir.join(format!("{stem}.{}", if is_mp4 { "m4a" } else { "webm" }));
     std::fs::rename(&part, &final_path).map_err(|e| e.to_string())?;
+    if is_mp4 && old_webm.exists() && std::fs::remove_file(&old_webm).is_ok() {
+        state.db.delete_local_tracks(&[old_webm.to_string_lossy().to_string()]);
+    }
     Ok((final_path, is_mp4))
 }
 
@@ -280,11 +291,8 @@ async fn fetch_ranged(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit_once('/'))
                 .and_then(|(_, t)| t.trim().parse().ok());
-            content_type = resp
-                .headers()
-                .get("Content-Type")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            content_type =
+                resp.headers().get("Content-Type").and_then(|v| v.to_str().ok()).map(str::to_owned);
         }
         let body = resp.bytes().await.map_err(|e| e.to_string())?;
         if body.is_empty() {
@@ -370,8 +378,8 @@ fn safe_name(raw: &str) -> String {
         s = "Unknown".into();
     }
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&s)) {
         s.push('_');

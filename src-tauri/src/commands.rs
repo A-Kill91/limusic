@@ -2896,7 +2896,9 @@ pub async fn download_album(
 
 /// The download running for album `id`, if any.
 #[tauri::command]
-pub async fn album_download_status(id: String) -> Result<Option<crate::download::Progress>, String> {
+pub async fn album_download_status(
+    id: String,
+) -> Result<Option<crate::download::Progress>, String> {
     Ok(crate::download::status(&id))
 }
 

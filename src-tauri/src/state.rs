@@ -915,6 +915,19 @@ impl AppState {
         }
     }
 
+    /// A stream for an album download (download.rs): AAC where YouTube offers it, so the file is a
+    /// taggable .m4a. Skips the URL cache both ways, since a cached playback URL is usually Opus and
+    /// a cached AAC one would change what playback gets.
+    pub(crate) async fn resolve_for_download(
+        &self,
+        video_id: &str,
+        is_upload: bool,
+    ) -> Result<PlaybackData, ResolveError> {
+        self.orchestrator
+            .resolve(video_id, is_upload, AudioQuality::Mp4, &self.disabled_clients())
+            .await
+    }
+
     /// User-disabled stream clients — comma-separated setting. Also the force-fail lever for the
     /// rustypipe-solo acceptance test; `LIMUSIC_DISABLED_CLIENTS` env overrides for quick testing.
     pub(crate) fn disabled_clients(&self) -> HashSet<String> {
