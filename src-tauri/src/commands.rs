@@ -1661,9 +1661,17 @@ pub async fn get_playlist_suggestions(
         .map_err(|e| e.to_string())
 }
 
-/// An album page. `id` is the album browseId (`MPRE…`).
+/// An album page. `id` is the album browseId (`MPRE…`). A downloaded album (download.rs) answers
+/// from its saved copy when YouTube can't be reached, so it opens offline.
 #[tauri::command]
-pub async fn get_album(state: St<'_>, id: String) -> Result<AlbumPage, String> {
+pub async fn get_album(state: St<'_>, id: String) -> Result<serde_json::Value, String> {
+    match fetch_album(&state, id.clone()).await {
+        Ok(page) => serde_json::to_value(page).map_err(|e| e.to_string()),
+        Err(e) => crate::download::saved_album(&state.app, &id).ok_or(e),
+    }
+}
+
+async fn fetch_album(state: &Arc<AppState>, id: String) -> Result<AlbumPage, String> {
     // A local album is built from SQLite, so it opens the same page while offline (local.rs).
     if let Some(key) = id.strip_prefix(crate::local::ALBUM_PREFIX) {
         return Ok(crate::local::album_page(&state.db, key));
@@ -2871,35 +2879,34 @@ pub async fn get_local_library(state: St<'_>) -> Result<crate::local::LocalLibra
     scan_local(&state).await
 }
 
-/// Download an album's tracks into the Local library (download.rs). Returns at once; progress
-/// arrives as `album-download` events.
+/// Download album `id` for offline listening (download.rs). Fetches the page fresh, so what gets
+/// saved is exactly what the page shows. Returns at once; progress arrives as `album-download`
+/// events.
 #[tauri::command]
-pub async fn download_album(
-    state: St<'_>,
-    id: String,
-    title: String,
-    artist: String,
-    thumbnail: Option<String>,
-    year: Option<String>,
-    items: Vec<SongItem>,
-) -> Result<(), String> {
+pub async fn download_album(state: St<'_>, id: String) -> Result<(), String> {
+    let page = fetch_album(&state, id.clone()).await?;
     let items: Vec<SongItem> =
-        items.into_iter().filter(|i| !crate::local::is_local_song(&i.video_id)).collect();
+        page.items.iter().filter(|i| !crate::local::is_local_song(&i.video_id)).cloned().collect();
     if items.is_empty() {
         return Err("Nothing to download".into());
     }
-    crate::download::start(
-        state.inner().clone(),
-        crate::download::AlbumRequest { id, title, artist, thumbnail, year, items },
-    )
+    let json = serde_json::to_value(&page).map_err(|e| e.to_string())?;
+    crate::download::start(state.inner().clone(), id, items, json)
 }
 
-/// The download running for album `id`, if any.
+/// Album `id`'s download: running, finished, or `None` for never downloaded.
 #[tauri::command]
 pub async fn album_download_status(
+    state: St<'_>,
     id: String,
 ) -> Result<Option<crate::download::Progress>, String> {
-    Ok(crate::download::status(&id))
+    Ok(crate::download::status(&state.app, &id))
+}
+
+/// Delete album `id`'s downloaded files. The album stays in the library.
+#[tauri::command]
+pub async fn remove_album_download(state: St<'_>, id: String) -> Result<(), String> {
+    crate::download::remove(&state.app, &id)
 }
 
 #[tauri::command]

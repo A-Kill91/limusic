@@ -1723,6 +1723,7 @@ pub fn run() {
             commands::remove_local_folder,
             commands::download_album,
             commands::album_download_status,
+            commands::remove_album_download,
             commands::allow_font_file,
             commands::get_artist,
             commands::get_artist_appears_on,

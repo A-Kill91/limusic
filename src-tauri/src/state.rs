@@ -915,19 +915,6 @@ impl AppState {
         }
     }
 
-    /// A stream for an album download (download.rs): AAC where YouTube offers it, so the file is a
-    /// taggable .m4a. Skips the URL cache both ways, since a cached playback URL is usually Opus and
-    /// a cached AAC one would change what playback gets.
-    pub(crate) async fn resolve_for_download(
-        &self,
-        video_id: &str,
-        is_upload: bool,
-    ) -> Result<PlaybackData, ResolveError> {
-        self.orchestrator
-            .resolve(video_id, is_upload, AudioQuality::Mp4, &self.disabled_clients())
-            .await
-    }
-
     /// User-disabled stream clients — comma-separated setting. Also the force-fail lever for the
     /// rustypipe-solo acceptance test; `LIMUSIC_DISABLED_CLIENTS` env overrides for quick testing.
     pub(crate) fn disabled_clients(&self) -> HashSet<String> {
@@ -1534,6 +1521,12 @@ impl AppState {
                 let _ = self.app.emit("local-changed", serde_json::json!({ "removed": removed }));
                 ResolveError::LocalMissing(path.to_owned())
             });
+        }
+        // A track from a downloaded album plays from its file (download.rs): no network needed.
+        if let Some(path) = crate::download::offline_path(&self.app, video_id) {
+            if let Ok(data) = crate::local::playback_data(video_id, &path.to_string_lossy()) {
+                return Ok(data);
+            }
         }
         // Callers asking for the same id at once take turns, and every turn after the first finds
         // the first one's URL in the cache just below instead of asking YouTube again.
@@ -5029,7 +5022,10 @@ impl AppState {
         // Login launches can run before Wi-Fi or DNS is ready (#483); a local file needs no
         // network. The other checks come after the wait: in that minute the user can start
         // something, join a room as a guest or turn this off.
-        if !crate::local::is_local_song(&item.video_id) && !crate::http::wait_for_network().await {
+        if !crate::local::is_local_song(&item.video_id)
+            && crate::download::offline_path(&self.app, &item.video_id).is_none()
+            && !crate::http::wait_for_network().await
+        {
             return;
         }
         // A linked phone already playing keeps the music; routed, this index would land on its queue.

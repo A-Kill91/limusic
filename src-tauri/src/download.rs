@@ -1,23 +1,21 @@
-//! Album downloads: save an album's tracks to disk so they play offline.
+//! Album downloads: keep an album's tracks on disk so it plays with no connection.
 //!
-//! Nothing new on the playback side. Each track is resolved by the same client chain playback uses
-//! (`AppState::resolve_for_download`), fetched in the same bounded range requests the audio proxy uses (an
-//! open-ended GET is throttled to roughly realtime, see audioproxy.rs), and written into a folder
-//! the Local tab watches. From then on it is an ordinary local file: `LOCAL:<path>`, no network.
+//! A downloaded album stays an ordinary YouTube album: same page, same ids, same place in the
+//! Albums tab. The only difference is underneath. Each track's audio sits in the app's own data
+//! folder as `downloads/<videoId>.<ext>`, saved exactly as YouTube streams it (usually Opus in
+//! WebM), and `AppState::resolve` plays that file instead of going to the network. The album page
+//! itself is kept next to it (`downloads/albums/<browseId>.json`), so it still opens offline.
 //!
-//! Layout: `<Music>/LiMusic/<Album artist>/<Album>/<NN> <Title>.m4a` plus `cover.jpg`.
-//! Downloads ask YouTube for its AAC stream (`AudioQuality::Mp4`), saved as-is with no re-encode,
-//! and tagged with lofty (title, artist, album, track, year, cover). A track YouTube offers no AAC
-//! for falls back to its Opus/WebM stream, which can't hold tags lofty writes, so every file's
-//! metadata also goes straight into the library table (`local::register_download`).
+//! Fetching uses the same resolver as playback and the same bounded range requests as the audio
+//! proxy (an open-ended GET is throttled to roughly realtime, see audioproxy.rs).
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use innertube::SongItem;
 use serde::Serialize;
-use std::io::Write;
 use tauri::{Emitter, Manager};
 
 use crate::state::AppState;
@@ -26,24 +24,23 @@ use crate::state::AppState;
 /// the throttle on open-ended reads.
 const CHUNK: u64 = 4 * 1024 * 1024;
 
-/// Folder under the user's Music folder that downloads land in.
-const DOWNLOAD_DIR: &str = "LiMusic";
+/// What a downloaded track's file may end in, in the order they are looked for.
+const EXTS: [&str; 3] = ["webm", "m4a", "audio"];
 
-/// What the album page shows while a download runs, and what `album-download` events carry.
+/// What the album page shows, and what `album-download` events carry.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
-    /// The YouTube album browseId the download was started from.
+    /// The album's browseId.
     pub id: String,
     pub done: usize,
     pub failed: usize,
     pub total: usize,
-    /// Title of the track being fetched now, `None` once finished.
+    /// Title of the track being fetched now, `None` when nothing is running.
     pub current: Option<String>,
     pub finished: bool,
-    /// The Local tab's id for the downloaded album, set once finished with at least one track.
-    pub local_id: Option<String>,
-    pub folder: Option<String>,
+    /// Bytes on disk for this album, once finished.
+    pub bytes: u64,
 }
 
 fn running() -> &'static Mutex<HashMap<String, Progress>> {
@@ -51,48 +48,134 @@ fn running() -> &'static Mutex<HashMap<String, Progress>> {
     RUNNING.get_or_init(Default::default)
 }
 
-/// The download in progress for album `id`, if any (so a page opened mid-download shows it).
-pub fn status(id: &str) -> Option<Progress> {
-    running().lock().ok()?.get(id).cloned()
+fn root(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("downloads"))
 }
 
-pub struct AlbumRequest {
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub thumbnail: Option<String>,
-    pub year: Option<String>,
-    pub items: Vec<SongItem>,
+/// Only ids made of YouTube's id alphabet ever become file names.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Start downloading in the background. `Err` only when one for this album is already running.
-pub fn start(state: Arc<AppState>, req: AlbumRequest) -> Result<(), String> {
+/// The downloaded file for `video_id`, if there is one.
+pub fn offline_path(app: &tauri::AppHandle, video_id: &str) -> Option<PathBuf> {
+    if !safe_id(video_id) {
+        return None;
+    }
+    let dir = root(app)?;
+    EXTS.iter().map(|ext| dir.join(format!("{video_id}.{ext}"))).find(|p| p.is_file())
+}
+
+fn album_file(app: &tauri::AppHandle, id: &str) -> Option<PathBuf> {
+    safe_id(id).then(|| root(app).map(|d| d.join("albums").join(format!("{id}.json"))))?
+}
+
+/// The album page saved when it was downloaded, for opening it offline.
+pub fn saved_album(app: &tauri::AppHandle, id: &str) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(album_file(app, id)?).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn saved_video_ids(page: &serde_json::Value) -> Vec<String> {
+    page.get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.get("video_id").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where album `id` stands: running, downloaded (`finished`), or `None` for never downloaded.
+pub fn status(app: &tauri::AppHandle, id: &str) -> Option<Progress> {
+    if let Some(p) = running().lock().ok().and_then(|m| m.get(id).cloned()) {
+        return Some(p);
+    }
+    let page = saved_album(app, id)?;
+    let ids = saved_video_ids(&page);
+    let files: Vec<PathBuf> = ids.iter().filter_map(|v| offline_path(app, v)).collect();
+    Some(Progress {
+        id: id.to_owned(),
+        done: files.len(),
+        failed: ids.len() - files.len(),
+        total: ids.len(),
+        current: None,
+        finished: true,
+        bytes: files.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum(),
+    })
+}
+
+/// Delete album `id`'s files and its saved page. A track another downloaded album also holds is
+/// kept for that album.
+pub fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    if running().lock().map_err(|e| e.to_string())?.contains_key(id) {
+        return Err("Wait for the download to finish first".into());
+    }
+    let Some(file) = album_file(app, id) else { return Ok(()) };
+    let Some(page) = saved_album(app, id) else { return Ok(()) };
+    let mut keep: std::collections::HashSet<String> = Default::default();
+    if let Some(dir) = file.parent() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path() == file {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                if let Ok(other) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    keep.extend(saved_video_ids(&other));
+                }
+            }
+        }
+    }
+    for vid in saved_video_ids(&page) {
+        if keep.contains(&vid) {
+            continue;
+        }
+        if let Some(p) = offline_path(app, &vid) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    std::fs::remove_file(&file).map_err(|e| e.to_string())
+}
+
+/// Start downloading album `id` in the background. `page` is its album page as the UI gets it,
+/// saved for offline use. `Err` only when this album is already downloading.
+pub fn start(
+    state: Arc<AppState>,
+    id: String,
+    items: Vec<SongItem>,
+    page: serde_json::Value,
+) -> Result<(), String> {
+    if !safe_id(&id) {
+        return Err("This album can't be downloaded".into());
+    }
     {
         let mut map = running().lock().map_err(|e| e.to_string())?;
-        if map.contains_key(&req.id) {
+        if map.contains_key(&id) {
             return Err("This album is already downloading".into());
         }
         map.insert(
-            req.id.clone(),
+            id.clone(),
             Progress {
-                id: req.id.clone(),
+                id: id.clone(),
                 done: 0,
                 failed: 0,
-                total: req.items.len(),
+                total: items.len(),
                 current: None,
                 finished: false,
-                local_id: None,
-                folder: None,
+                bytes: 0,
             },
         );
     }
     tauri::async_runtime::spawn(async move {
-        let id = req.id.clone();
-        let last = run(&state, req).await;
-        emit(&state, &last);
+        let last = run(&state, &id, &items, &page).await;
         if let Ok(mut map) = running().lock() {
             map.remove(&id);
         }
+        let _ = state.app.emit("album-download", &last);
     });
     Ok(())
 }
@@ -106,154 +189,90 @@ fn emit(state: &AppState, p: &Progress) {
     let _ = state.app.emit("album-download", p);
 }
 
-async fn run(state: &Arc<AppState>, req: AlbumRequest) -> Progress {
-    let total = req.items.len();
+async fn run(
+    state: &Arc<AppState>,
+    id: &str,
+    items: &[SongItem],
+    page: &serde_json::Value,
+) -> Progress {
     let mut p = Progress {
-        id: req.id.clone(),
+        id: id.to_owned(),
         done: 0,
         failed: 0,
-        total,
+        total: items.len(),
         current: None,
         finished: false,
-        local_id: None,
-        folder: None,
+        bytes: 0,
     };
-
-    let album_dir = match album_dir(state, &req.artist, &req.title) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "album download: no folder");
-            p.failed = total;
-            p.finished = true;
-            return p;
-        }
+    let (Some(dir), Some(page_file)) = (root(&state.app), album_file(&state.app, id)) else {
+        p.failed = p.total;
+        p.finished = true;
+        return p;
     };
-    p.folder = Some(album_dir.to_string_lossy().to_string());
-
-    // Watch the root folder (once) so the Local tab lists what we write, and let the webview read
-    // its artwork over the asset protocol.
-    if let Some(root) = album_dir.parent().and_then(Path::parent) {
-        crate::local::add_folder(&state.db, root.to_string_lossy().to_string());
-        crate::local::allow_music_paths(&state.app, &state.db);
+    if let Err(e) = std::fs::create_dir_all(dir.join("albums")) {
+        tracing::warn!(error = %e, "album download: no folder");
+        p.failed = p.total;
+        p.finished = true;
+        return p;
+    }
+    // Saved first, so the page opens offline even if the download is interrupted part-way.
+    if let Ok(json) = serde_json::to_string(page) {
+        let _ = std::fs::write(&page_file, json);
     }
 
-    let cover_bytes = match req.thumbnail.as_deref() {
-        Some(url) => fetch_all(&crate::media::cover_url(url)).await.ok(),
-        None => None,
-    };
-    let cover_path = album_dir.join("cover.jpg");
-    let cover = match &cover_bytes {
-        Some(b) if std::fs::write(&cover_path, b).is_ok() => {
-            Some(cover_path.to_string_lossy().to_string())
-        }
-        _ => None,
-    };
-
-    let width = total.to_string().len().max(2);
-    for (i, item) in req.items.iter().enumerate() {
-        let track_no = (i + 1) as i64;
+    for item in items {
         p.current = Some(item.title.clone());
         emit(state, &p);
-
-        let stem = format!("{:0width$} {}", track_no, safe_name(&item.title), width = width);
-        match download_track(state, item, &album_dir, &stem).await {
-            Ok((path, is_mp4)) => {
-                let duration_secs =
-                    crate::state::parse_duration_ms(item.duration.as_deref()) / 1000;
-                if is_mp4 {
-                    let _ = write_tags(&path, item, &req, track_no, cover_bytes.as_deref());
-                }
-                crate::local::register_download(
-                    &state.db,
-                    &crate::local::DownloadedTrack {
-                        path: &path,
-                        title: &item.title,
-                        artist: &item.artists,
-                        album: &req.title,
-                        album_artist: &req.artist,
-                        track_no,
-                        duration_secs,
-                        cover: cover.clone(),
-                    },
-                );
-                p.done += 1;
-            }
+        match download_track(state, item, &dir).await {
+            Ok(()) => p.done += 1,
             Err(e) => {
                 tracing::warn!(video_id = %item.video_id, error = %e, "album download: track failed");
                 p.failed += 1;
             }
         }
     }
-
     p.current = None;
     p.finished = true;
-    if p.done > 0 {
-        p.local_id = Some(crate::local::downloaded_album_id(&req.title, &req.artist));
-        // The Local tab refreshes on this.
-        let _ = state.app.emit("local-changed", serde_json::json!({ "removed": [] }));
-    }
+    p.bytes = status(&state.app, id).map(|s| s.bytes).unwrap_or(0);
     p
 }
 
-/// `<Music>/LiMusic/<artist>/<album>`, created.
-fn album_dir(state: &AppState, artist: &str, album: &str) -> Result<PathBuf, String> {
-    let music = state
-        .app
-        .path()
-        .audio_dir()
-        .or_else(|_| state.app.path().home_dir().map(|h| h.join("Music")))
-        .map_err(|e| e.to_string())?;
-    let dir = music.join(DOWNLOAD_DIR).join(safe_name(artist)).join(safe_name(album));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-/// Resolve and fetch one track. Returns the final path and whether it is MP4 (taggable).
-async fn download_track(
-    state: &AppState,
-    item: &SongItem,
-    dir: &Path,
-    stem: &str,
-) -> Result<(PathBuf, bool), String> {
-    // Already there as .m4a from an earlier run: keep it. An older .webm is fetched again as AAC.
-    let existing = dir.join(format!("{stem}.m4a"));
-    if existing.exists() {
-        return Ok((existing, true));
+async fn download_track(state: &AppState, item: &SongItem, dir: &Path) -> Result<(), String> {
+    if !safe_id(&item.video_id) {
+        return Err("not a YouTube track".into());
     }
-    let old_webm = dir.join(format!("{stem}.webm"));
-
-    // AAC where YouTube has it, so the file is a real .m4a that takes tags.
+    if offline_path(&state.app, &item.video_id).is_some() {
+        return Ok(()); // already here, from this album or another
+    }
+    let duration_secs = crate::state::parse_duration_ms(item.duration.as_deref()) / 1000;
     let data = state
-        .resolve_for_download(&item.video_id, item.is_upload)
+        .resolve(&item.video_id, item.is_upload, duration_secs)
         .await
         .map_err(|e| e.to_string())?;
     if data.live {
         return Err("live stream, nothing to download".into());
     }
-
-    let part = dir.join(format!("{stem}.part"));
-    let result = fetch_ranged(&data.stream_url, &data.headers, &part).await;
-    let content_type = match result {
+    let part = dir.join(format!("{}.part", item.video_id));
+    let content_type = match fetch_ranged(&data.stream_url, &data.headers, &part).await {
         Ok(ct) => ct,
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
     };
-    // The resolver's last resort on some networks is an HLS playlist (#802), which is a list of
-    // segments, not a file.
-    if content_type.as_deref().is_some_and(|c| c.contains("mpegurl")) {
+    let ct = content_type.as_deref().unwrap_or("");
+    if ct.contains("mpegurl") {
         let _ = std::fs::remove_file(&part);
         return Err("only a segmented stream was available".into());
     }
-    let is_mp4 = content_type.as_deref().is_some_and(|c| c.contains("mp4"))
-        || matches!(data.itag, 139 | 140 | 141 | 256 | 258);
-    let final_path = dir.join(format!("{stem}.{}", if is_mp4 { "m4a" } else { "webm" }));
-    std::fs::rename(&part, &final_path).map_err(|e| e.to_string())?;
-    if is_mp4 && old_webm.exists() && std::fs::remove_file(&old_webm).is_ok() {
-        state.db.delete_local_tracks(&[old_webm.to_string_lossy().to_string()]);
-    }
-    Ok((final_path, is_mp4))
+    let ext = if ct.contains("webm") {
+        "webm"
+    } else if ct.contains("mp4") {
+        "m4a"
+    } else {
+        "audio"
+    };
+    std::fs::rename(&part, dir.join(format!("{}.{ext}", item.video_id))).map_err(|e| e.to_string())
 }
 
 /// Fetch `url` into `out` in bounded range requests. Returns the upstream content type.
@@ -315,87 +334,16 @@ async fn fetch_ranged(
     Ok(content_type)
 }
 
-async fn fetch_all(url: &str) -> Result<Vec<u8>, String> {
-    let resp = crate::http::client().get(url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("cover answered {}", resp.status()));
-    }
-    Ok(resp.bytes().await.map_err(|e| e.to_string())?.to_vec())
-}
-
-/// Embed title, artist, album, track number, year and cover into an MP4 file.
-fn write_tags(
-    path: &Path,
-    item: &SongItem,
-    req: &AlbumRequest,
-    track_no: i64,
-    cover: Option<&[u8]>,
-) -> Result<(), String> {
-    use lofty::config::WriteOptions;
-    use lofty::file::TaggedFileExt;
-    use lofty::picture::{MimeType, Picture, PictureType};
-    use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
-
-    let tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-    let mut tag = Tag::new(tagged.primary_tag_type());
-    tag.set_title(item.title.clone());
-    tag.set_artist(item.artists.clone());
-    tag.set_album(req.title.clone());
-    tag.insert_text(ItemKey::AlbumArtist, req.artist.clone());
-    tag.set_track(track_no as u32);
-    tag.set_track_total(req.items.len() as u32);
-    if let Some(y) = req.year.as_deref().or(item.year.as_deref()) {
-        tag.insert_text(ItemKey::Year, y.to_owned());
-    }
-    if let Some(bytes) = cover {
-        tag.push_picture(Picture::new_unchecked(
-            PictureType::CoverFront,
-            Some(MimeType::Jpeg),
-            None,
-            bytes.to_vec(),
-        ));
-    }
-    tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
-}
-
-/// A file or folder name that's legal on Windows, macOS and Linux.
-fn safe_name(raw: &str) -> String {
-    let mut s: String = raw
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    // Windows drops trailing dots and spaces, which would make the path we keep wrong.
-    while s.ends_with('.') || s.ends_with(' ') {
-        s.pop();
-    }
-    let s = s.trim().to_string();
-    let mut s: String = s.chars().take(120).collect();
-    if s.is_empty() {
-        s = "Unknown".into();
-    }
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&s)) {
-        s.push('_');
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::safe_id;
 
     #[test]
-    fn names_are_safe_everywhere() {
-        assert_eq!(safe_name("AC/DC: Live?"), "AC_DC_ Live_");
-        assert_eq!(safe_name("Hello. "), "Hello");
-        assert_eq!(safe_name("con"), "con_");
-        assert_eq!(safe_name("   "), "Unknown");
+    fn only_youtube_ids_become_file_names() {
+        assert!(safe_id("dQw4w9WgXcQ"));
+        assert!(safe_id("MPREb_abc-123"));
+        assert!(!safe_id("../../etc"));
+        assert!(!safe_id("LOCAL:C:\\x.mp3"));
+        assert!(!safe_id(""));
     }
 }

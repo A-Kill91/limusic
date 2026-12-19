@@ -258,9 +258,6 @@ pub enum AudioQuality {
     Low,
     /// Desktop has no metered-network concept → treat AUTO as "prefer HIGH" (context/12).
     Auto,
-    /// The best AAC (MP4) stream, for album downloads that want a taggable .m4a. Falls back to
-    /// `High`'s pick when a response carries no AAC.
-    Mp4,
 }
 
 /// The rendition of a live HLS master playlist to hand mpv (#424), so it opens one and none of
@@ -343,17 +340,6 @@ pub fn find_format(data: &StreamingData, quality: AudioQuality) -> Option<&Forma
                 .then(a.codec_score().cmp(&b.codec_score()))
                 .then(a.bitrate.cmp(&b.bitrate))
         }),
-        AudioQuality::Mp4 => {
-            let aac: Vec<&Format> =
-                audio.iter().copied().filter(|f| f.mime_type.contains("mp4a")).collect();
-            let pool = if aac.is_empty() { audio } else { aac };
-            pool.into_iter().max_by(|a, b| {
-                a.quality_rank()
-                    .cmp(&b.quality_rank())
-                    .then(a.audio_channels.unwrap_or(2).cmp(&b.audio_channels.unwrap_or(2)))
-                    .then(a.bitrate.cmp(&b.bitrate))
-            })
-        }
         AudioQuality::Low => {
             let capped: Vec<&&Format> = audio.iter().filter(|f| f.bitrate <= 128_000).collect();
             let pool = if capped.is_empty() { audio.iter().collect() } else { capped };
@@ -485,29 +471,6 @@ mod tests {
         let sd = serde_json::from_str::<PlayerResponse>(json).unwrap().streaming_data.unwrap();
         assert_eq!(find_format(&sd, AudioQuality::High).unwrap().url.as_deref(), Some("en"));
         assert_eq!(find_format(&sd, AudioQuality::Low).unwrap().url.as_deref(), Some("en"));
-    }
-
-    /// Downloads ask for AAC so the file is a taggable .m4a; with none on offer they get High's pick.
-    #[test]
-    fn find_format_mp4_prefers_aac() {
-        let json = r#"{
-            "playabilityStatus": { "status": "OK" },
-            "streamingData": { "adaptiveFormats": [
-                { "itag": 251, "url": "opus", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 150000, "audioQuality": "AUDIO_QUALITY_MEDIUM" },
-                { "itag": 139, "url": "aac-lo", "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 50000, "audioQuality": "AUDIO_QUALITY_LOW" },
-                { "itag": 140, "url": "aac", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "audioQuality": "AUDIO_QUALITY_MEDIUM" }
-            ] }
-        }"#;
-        let sd = serde_json::from_str::<PlayerResponse>(json).unwrap().streaming_data.unwrap();
-        assert_eq!(find_format(&sd, AudioQuality::Mp4).unwrap().itag, 140);
-        let opus_only = r#"{
-            "playabilityStatus": { "status": "OK" },
-            "streamingData": { "adaptiveFormats": [
-                { "itag": 251, "url": "opus", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 150000, "audioQuality": "AUDIO_QUALITY_MEDIUM" }
-            ] }
-        }"#;
-        let sd = serde_json::from_str::<PlayerResponse>(opus_only).unwrap().streaming_data.unwrap();
-        assert_eq!(find_format(&sd, AudioQuality::Mp4).unwrap().itag, 251);
     }
 
     /// An RSS-feed podcast episode (#294): no adaptive formats, only the feed's own mp3 as a

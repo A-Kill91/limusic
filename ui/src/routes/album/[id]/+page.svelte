@@ -1,6 +1,7 @@
 <script lang="ts">
     import { page } from "$app/state";
     import { goto } from "$app/navigation";
+    import { ask } from "@tauri-apps/plugin-dialog";
     import { HugeiconsIcon } from "@hugeicons/svelte";
     import {
         PlayIcon,
@@ -217,18 +218,20 @@
         }
     }
 
-    // Album download (download.rs): saves every track into the Local library so it plays offline.
+    // Album download (download.rs): keeps the tracks on disk so the album plays with no
+    // connection. It stays this same album in the Albums tab; playback picks the files up by itself.
     // The backend runs it in the background; this page only mirrors its progress events, so
-    // leaving and coming back mid-download picks the bar up again.
+    // leaving and coming back mid-download picks the progress up again.
     let download = $state<api.AlbumDownload | null>(null);
     const downloading = $derived(!!download && !download.finished);
+    const downloaded = $derived(!!download?.finished && download.done > 0);
 
     $effect(() => {
         const aid = id;
         download = null;
         if (!aid || api.isLocalId(aid)) return;
         api.albumDownloadStatus(aid).then((p) => {
-            if (aid === id && p) download = p;
+            if (aid === id) download = p;
         });
         const un = api.onAlbumDownload((p) => {
             if (p.id !== id) return;
@@ -237,7 +240,7 @@
             if (p.done === 0) toast.error("Download failed");
             else if (p.failed > 0)
                 toast.error(`Downloaded ${p.done} of ${p.total} tracks — ${p.failed} failed`);
-            else toast.success(`Downloaded ${p.done} tracks to your Local library`);
+            else toast.success("Album downloaded: it plays offline now");
         });
         return () => un.then((f) => f());
     });
@@ -246,25 +249,35 @@
         const a = album;
         if (!a?.items.length || downloading) return;
         menuOpen = false;
-        const year = a.subtitle?.match(/\b(\d{4})\b/)?.[1] ?? a.items[0]?.year ?? null;
-        download = { id, done: 0, failed: 0, total: a.items.length, finished: false };
+        // A downloaded album lives in the Albums tab, so save it there if it isn't yet. The local
+        // row is what keeps its card in the tab while offline.
+        if (!inLibrary) await toggleLibrary();
+        else noteLibrary(asItem(), true);
+        download = { id, done: 0, failed: 0, total: a.items.length, finished: false, bytes: 0 };
         try {
-            await api.downloadAlbum({
-                id,
-                title: a.title ?? "Album",
-                artist: a.artist ?? a.items[0]?.artists ?? "Unknown artist",
-                thumbnail: a.thumbnail ?? null,
-                year,
-                items: a.items,
-            });
+            await api.downloadAlbum(id);
         } catch (e) {
             download = null;
             toast.error(String(e));
         }
     }
 
-    function openDownloaded() {
-        if (download?.localId) goto(`/album/${encodeURIComponent(download.localId)}`);
+    async function removeDownload() {
+        const d = download;
+        if (!d?.finished) return;
+        const mb = Math.round(d.bytes / 1024 / 1024);
+        const sure = await ask(
+            `Remove this album's download (${mb} MB)? It stays in your library and plays online.`,
+            { title: "Remove download", kind: "warning", okLabel: "Remove", cancelLabel: "Keep" },
+        );
+        if (!sure) return;
+        try {
+            await api.removeAlbumDownload(id);
+            download = null;
+            toast.success("Download removed");
+        } catch (e) {
+            toast.error(String(e));
+        }
     }
 
     function queue(next: boolean) {
@@ -435,11 +448,13 @@
                         />
                         {inLibrary ? t("library.in_library") : t("library.save_to_library")}
                     </button>
-                    {#if download?.finished && download.localId}
+                    {#if downloaded && download}
                         <button
                             class="flex cursor-pointer items-center gap-2 rounded-full border border-primary px-5 py-2.5 text-sm font-semibold text-primary transition hover:bg-accent/10"
-                            onclick={openDownloaded}
-                            title={download.folder ?? undefined}
+                            onclick={removeDownload}
+                            title={download.failed > 0
+                                ? `${download.done} of ${download.total} tracks downloaded. Click to remove.`
+                                : "Plays offline. Click to remove the download."}
                         >
                             <HugeiconsIcon icon={Tick02Icon} class="h-4 w-4" />
                             Downloaded

@@ -1041,7 +1041,7 @@ export const removeLocalFolder = (path: string) =>
 	invoke<LocalLibrary>('remove_local_folder', { path });
 
 // --- album downloads (download.rs) -----------------------------------------------------------
-/** A running album download. `localId` is the Local tab's album once it finished. */
+/** An album's offline download: running (`finished` false) or on disk (`finished` true). */
 export interface AlbumDownload {
 	id: string;
 	done: number;
@@ -1049,19 +1049,12 @@ export interface AlbumDownload {
 	total: number;
 	current?: string | null;
 	finished: boolean;
-	localId?: string | null;
-	folder?: string | null;
+	bytes: number;
 }
-export const downloadAlbum = (a: {
-	id: string;
-	title: string;
-	artist: string;
-	thumbnail?: string | null;
-	year?: string | null;
-	items: SongItem[];
-}) => invoke<void>('download_album', a);
+export const downloadAlbum = (id: string) => invoke<void>('download_album', { id });
 export const albumDownloadStatus = (id: string) =>
 	invoke<AlbumDownload | null>('album_download_status', { id });
+export const removeAlbumDownload = (id: string) => invoke<void>('remove_album_download', { id });
 export const onAlbumDownload = (cb: (p: AlbumDownload) => void): Promise<UnlistenFn> =>
 	listen<AlbumDownload>('album-download', (e) => cb(e.payload));
 
