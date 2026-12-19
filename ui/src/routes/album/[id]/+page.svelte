@@ -53,7 +53,8 @@
         toggleSaved,
     } from "$lib/player.svelte";
     import { getCached, putCached } from "$lib/pagecache";
-    import { thumb, loadOfflineCovers } from "$lib/thumb";
+    import { thumb } from "$lib/thumb";
+    import { loadOfflineCovers } from "$lib/offlinecovers";
     import { anchorMenu, fitMenu, NO_ANCHOR, toBody } from "$lib/menu";
     import { t } from "$lib/i18n.svelte";
 

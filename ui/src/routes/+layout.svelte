@@ -68,7 +68,7 @@
 	import { initZoom } from '$lib/zoom.svelte';
 	import { initShortcuts } from '$lib/shortcuts';
 	import { initErrorLog } from '$lib/errlog';
-	import { loadOfflineCovers } from '$lib/thumb';
+	import { loadOfflineCovers } from '$lib/offlinecovers';
 	import {
 		updateState,
 		availableMessage,

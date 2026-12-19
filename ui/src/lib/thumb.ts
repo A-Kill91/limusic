@@ -1,23 +1,18 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { SvelteMap } from 'svelte/reactivity';
-import { offlineCovers as fetchOfflineCovers } from './api';
 
 // Downloaded albums' covers (download.rs), keyed by the online image each replaces with its size
-// suffix cut off. Reactive, so artwork already on screen switches over once a download finishes.
-const offline = new SvelteMap<string, string>();
+// suffix cut off. Read at startup, before anything is offline; a cover saved later is picked up by
+// the next render (online, the image it replaces still shows meanwhile). Filled by
+// offlinecovers.ts, which keeps this file free of the command layer for the self-check.
+const offline = new Map<string, string>();
 
 /** The online image `url` stands for, minus its size: `download.rs::cover_key` cuts the same way. */
 const coverKey = (url: string) => url.split('=')[0];
 
-/** Read the saved covers. At startup, and again after a download finishes or is removed. */
-export async function loadOfflineCovers() {
-	try {
-		const covers = await fetchOfflineCovers();
-		offline.clear();
-		for (const c of covers) offline.set(c.key, c.path);
-	} catch (e) {
-		console.error('offline covers', e);
-	}
+/** Replace the saved-cover table. */
+export function setOfflineCovers(covers: { key: string; path: string }[]) {
+	offline.clear();
+	for (const c of covers) offline.set(c.key, c.path);
 }
 
 // Rewrite a Google image URL to (about) the pixel size a slot actually renders, so WebKitGTK
