@@ -68,6 +68,7 @@
 	import { initZoom } from '$lib/zoom.svelte';
 	import { initShortcuts } from '$lib/shortcuts';
 	import { initErrorLog } from '$lib/errlog';
+	import { loadOfflineCovers } from '$lib/thumb';
 	import {
 		updateState,
 		availableMessage,
@@ -216,6 +217,8 @@
 	onMount(() => {
 		// Before the mini-window bail-out: both windows run this SPA and both can throw.
 		initErrorLog();
+		// Downloaded albums' artwork, so it shows with no connection (download.rs).
+		loadOfflineCovers();
 		if (isMini) {
 			// The widget gets the transport keys too. No zoom: it is a fixed-size card.
 			const teardownMiniApp = initApp(true);

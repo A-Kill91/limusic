@@ -1724,6 +1724,7 @@ pub fn run() {
             commands::download_album,
             commands::album_download_status,
             commands::remove_album_download,
+            commands::offline_covers,
             commands::allow_font_file,
             commands::get_artist,
             commands::get_artist_appears_on,

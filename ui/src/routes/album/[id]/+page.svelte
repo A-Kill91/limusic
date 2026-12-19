@@ -53,7 +53,7 @@
         toggleSaved,
     } from "$lib/player.svelte";
     import { getCached, putCached } from "$lib/pagecache";
-    import { thumb } from "$lib/thumb";
+    import { thumb, loadOfflineCovers } from "$lib/thumb";
     import { anchorMenu, fitMenu, NO_ANCHOR, toBody } from "$lib/menu";
     import { t } from "$lib/i18n.svelte";
 
@@ -237,6 +237,7 @@
             if (p.id !== id) return;
             download = p;
             if (!p.finished) return;
+            loadOfflineCovers();
             if (p.done === 0) toast.error("Download failed");
             else if (p.failed > 0)
                 toast.error(`Downloaded ${p.done} of ${p.total} tracks — ${p.failed} failed`);
@@ -274,6 +275,7 @@
         try {
             await api.removeAlbumDownload(id);
             download = null;
+            loadOfflineCovers();
             toast.success("Download removed");
         } catch (e) {
             toast.error(String(e));

@@ -1,4 +1,24 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
+import { SvelteMap } from 'svelte/reactivity';
+import { offlineCovers as fetchOfflineCovers } from './api';
+
+// Downloaded albums' covers (download.rs), keyed by the online image each replaces with its size
+// suffix cut off. Reactive, so artwork already on screen switches over once a download finishes.
+const offline = new SvelteMap<string, string>();
+
+/** The online image `url` stands for, minus its size: `download.rs::cover_key` cuts the same way. */
+const coverKey = (url: string) => url.split('=')[0];
+
+/** Read the saved covers. At startup, and again after a download finishes or is removed. */
+export async function loadOfflineCovers() {
+	try {
+		const covers = await fetchOfflineCovers();
+		offline.clear();
+		for (const c of covers) offline.set(c.key, c.path);
+	} catch (e) {
+		console.error('offline covers', e);
+	}
+}
 
 // Rewrite a Google image URL to (about) the pixel size a slot actually renders, so WebKitGTK
 // doesn't decode a 544px (or 1080p) image for a 40px row. Only lh3/yt3 googleusercontent-style
@@ -12,6 +32,9 @@ export function thumb(url: string | undefined | null, px: number): string | unde
 	// boundary so what gets stored (queue, Shortcuts) stays the real path — which is also what
 	// MPRIS needs.
 	if (url.startsWith('/') || /^[A-Za-z]:[\\/]/.test(url)) return convertFileSrc(url);
+	// A downloaded album's artwork comes off disk, online or not, so it is there with no connection.
+	const saved = offline.get(coverKey(url));
+	if (saved) return convertFileSrc(saved);
 	// Every InnerTube reply, /player included, tops a video's thumbs out at 426x240, which the big
 	// player crops square and stretches (#425). Ask for the 1280x720 file instead; not every video
 	// has one, so the caller steps down to the original on a miss (`isMissingThumb`).

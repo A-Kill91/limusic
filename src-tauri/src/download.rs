@@ -138,7 +138,65 @@ pub fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
             let _ = std::fs::remove_file(p);
         }
     }
+    if let Some(cover) = cover_file(app, id) {
+        let _ = std::fs::remove_file(cover);
+    }
     std::fs::remove_file(&file).map_err(|e| e.to_string())
+}
+
+fn cover_file(app: &tauri::AppHandle, id: &str) -> Option<PathBuf> {
+    safe_id(id).then(|| root(app).map(|d| d.join("covers").join(format!("{id}.jpg"))))?
+}
+
+/// An image URL with its size suffix dropped (`…=w120-h120-l90-rj` → `…`), so every size the UI
+/// asks for maps to one saved file. `thumb.ts` cuts URLs the same way.
+fn cover_key(url: &str) -> &str {
+    url.split('=').next().unwrap_or(url)
+}
+
+/// One saved cover: which online image it stands in for, and the file on disk.
+#[derive(Debug, Clone, Serialize)]
+pub struct OfflineCover {
+    pub key: String,
+    pub path: String,
+}
+
+/// Every downloaded album's cover, keyed by the online image it replaces: the album's own artwork,
+/// and its tracks' (usually the same picture). The UI shows these instead of the online images,
+/// which is what keeps the artwork up with no connection. Also lets the webview read the folder.
+pub fn offline_covers(app: &tauri::AppHandle) -> Vec<OfflineCover> {
+    let Some(dir) = root(app) else { return Vec::new() };
+    let _ = app.asset_protocol_scope().allow_directory(dir.join("covers"), false);
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir.join("albums")).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(cover) = cover_file(app, id).filter(|c| c.is_file()) else { continue };
+        let Some(page) = saved_album(app, id) else { continue };
+        let cover = cover.to_string_lossy().to_string();
+        let mut keys: std::collections::HashSet<String> = Default::default();
+        let thumbs = std::iter::once(page.get("thumbnail")).chain(
+            page.get("items")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(|i| i.get("thumbnail")),
+        );
+        for t in thumbs.flatten().filter_map(|v| v.as_str()) {
+            if keys.insert(cover_key(t).to_owned()) {
+                out.push(OfflineCover { key: cover_key(t).to_owned(), path: cover.clone() });
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_all(url: &str) -> Result<Vec<u8>, String> {
+    let resp = crate::http::client().get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("cover answered {}", resp.status()));
+    }
+    Ok(resp.bytes().await.map_err(|e| e.to_string())?.to_vec())
 }
 
 /// Start downloading album `id` in the background. `page` is its album page as the UI gets it,
@@ -218,6 +276,22 @@ async fn run(
     // Saved first, so the page opens offline even if the download is interrupted part-way.
     if let Ok(json) = serde_json::to_string(page) {
         let _ = std::fs::write(&page_file, json);
+    }
+    // The cover, at a size big enough for the album page and the player.
+    let thumb = page.get("thumbnail").and_then(|v| v.as_str());
+    if let (Some(url), Some(file)) = (thumb, cover_file(&state.app, id)) {
+        let saved = match fetch_all(&crate::media::cover_url(url)).await {
+            Ok(bytes) => std::fs::create_dir_all(dir.join("covers"))
+                .and_then(|_| std::fs::write(&file, bytes))
+                .is_ok(),
+            Err(e) => {
+                tracing::warn!(error = %e, "album download: no cover");
+                false
+            }
+        };
+        if saved {
+            let _ = state.app.asset_protocol_scope().allow_directory(dir.join("covers"), false);
+        }
     }
 
     for item in items {

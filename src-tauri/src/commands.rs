@@ -2903,6 +2903,12 @@ pub async fn album_download_status(
     Ok(crate::download::status(&state.app, &id))
 }
 
+/// Saved covers of downloaded albums, keyed by the online image each one replaces.
+#[tauri::command]
+pub async fn offline_covers(state: St<'_>) -> Result<Vec<crate::download::OfflineCover>, String> {
+    Ok(crate::download::offline_covers(&state.app))
+}
+
 /// Delete album `id`'s downloaded files. The album stays in the library.
 #[tauri::command]
 pub async fn remove_album_download(state: St<'_>, id: String) -> Result<(), String> {

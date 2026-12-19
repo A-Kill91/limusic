@@ -1055,6 +1055,8 @@ export const downloadAlbum = (id: string) => invoke<void>('download_album', { id
 export const albumDownloadStatus = (id: string) =>
 	invoke<AlbumDownload | null>('album_download_status', { id });
 export const removeAlbumDownload = (id: string) => invoke<void>('remove_album_download', { id });
+/** Downloaded albums' saved covers: `key` is the online image (size suffix cut), `path` the file. */
+export const offlineCovers = () => invoke<{ key: string; path: string }[]>('offline_covers');
 export const onAlbumDownload = (cb: (p: AlbumDownload) => void): Promise<UnlistenFn> =>
 	listen<AlbumDownload>('album-download', (e) => cb(e.payload));
 
