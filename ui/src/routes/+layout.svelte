@@ -69,6 +69,7 @@
 	import { initShortcuts } from '$lib/shortcuts';
 	import { initErrorLog } from '$lib/errlog';
 	import { loadOfflineCovers } from '$lib/offlinecovers';
+	import { initDownloads } from '$lib/downloads.svelte';
 	import {
 		updateState,
 		availableMessage,
@@ -238,6 +239,7 @@
 		const teardownLimusic = watchLimusic();
 		const teardownZoom = initZoom();
 		const teardownShortcuts = initShortcuts();
+		const teardownDownloads = initDownloads();
 		initImport();
 		let syncing = false;
 		let changed = false;
@@ -282,6 +284,7 @@
 			window.removeEventListener('storage', syncPrefs);
 			void backupListener.then((unlisten) => unlisten?.());
 			clearInterval(updateTimer);
+			teardownDownloads();
 			teardownApp();
 			teardownLimusic();
 			teardownWin();

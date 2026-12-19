@@ -57,6 +57,8 @@
 	let error = $state<string | null>(null);
 	let loadingMore = $state(false);
 	let moreError = $state(false);
+	/** Showing downloaded songs because the library itself couldn't be loaded. */
+	let offline = $state(false);
 
 	// A library runs to thousands of songs and WebKitGTK does not enjoy thousands of rows, so render
 	// a page at a time (same pager as the Local tab). Play all and Shuffle take every song either
@@ -85,7 +87,9 @@
 	// been scrolled in", which reads as 25+ on a library of thousands. Match counts are honest (the
 	// filter walks every page), and say so while that walk is still running.
 	const line = $derived(
-		filtering
+		offline && !filtering
+			? `Offline: your ${songs.length.toLocaleString()} downloaded songs`
+			: filtering
 			? token && !moreError
 				? t('library.matching_songs_so_far', { count: shownSongs.length.toLocaleString() })
 				: t('library.matching_songs', { count: shownSongs.length.toLocaleString() })
@@ -129,6 +133,7 @@
 	async function load() {
 		loading = true;
 		error = null;
+		offline = false;
 		moreError = false;
 		try {
 			const page = await api.getPlaylist(BROWSE_ID);
@@ -136,7 +141,16 @@
 			token = page.continuation;
 			cache();
 		} catch (e) {
-			error = String(e);
+			// No YouTube (offline, usually): what's downloaded still plays, so list that instead of
+			// an error. Not cached, so the real library comes back on the next visit.
+			const saved = uploads ? [] : await api.offlineSongs().catch(() => []);
+			if (saved.length) {
+				songs = saved;
+				token = undefined;
+				offline = true;
+			} else {
+				error = String(e);
+			}
 		} finally {
 			loading = false;
 		}

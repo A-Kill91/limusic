@@ -2909,6 +2909,34 @@ pub async fn offline_covers(state: St<'_>) -> Result<Vec<crate::download::Offlin
     Ok(crate::download::offline_covers(&state.app))
 }
 
+/// Download one song for offline listening (download.rs). Returns at once; the result arrives as
+/// a `song-download` event.
+#[tauri::command]
+pub async fn download_song(state: St<'_>, item: SongItem) -> Result<(), String> {
+    if crate::local::is_local_song(&item.video_id) {
+        return Err("This song is already on this computer".into());
+    }
+    crate::download::start_song(state.inner().clone(), item)
+}
+
+/// Forget a song downloaded on its own; its file goes unless a downloaded album holds it.
+#[tauri::command]
+pub async fn remove_song_download(state: St<'_>, video_id: String) -> Result<(), String> {
+    crate::download::remove_song(&state.app, &video_id)
+}
+
+/// Every videoId with a downloaded file, from an album or on its own.
+#[tauri::command]
+pub async fn downloaded_ids(state: St<'_>) -> Result<Vec<String>, String> {
+    Ok(crate::download::downloaded_ids(&state.app))
+}
+
+/// Every downloaded song as one list, for Library ▸ Songs when YouTube can't be reached.
+#[tauri::command]
+pub async fn offline_songs(state: St<'_>) -> Result<Vec<SongItem>, String> {
+    Ok(crate::download::offline_songs(&state.app))
+}
+
 /// Delete album `id`'s downloaded files. The album stays in the library.
 #[tauri::command]
 pub async fn remove_album_download(state: St<'_>, id: String) -> Result<(), String> {

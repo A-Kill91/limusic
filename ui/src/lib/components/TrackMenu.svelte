@@ -25,8 +25,16 @@
 		DashboardSquare02Icon,
 		Share08Icon,
 		PreferenceVerticalIcon,
-		PencilEdit02Icon
+		PencilEdit02Icon,
+		Download04Icon,
+		Delete02Icon
 	} from '@hugeicons/core-free-icons';
+	import {
+		downloaded,
+		downloadingSongs,
+		downloadSong,
+		removeSongDownload
+	} from '$lib/downloads.svelte';
 	import * as api from '$lib/api';
 	import type { SongItem } from '$lib/api';
 	import { anchorMenu, ctxHost, fitMenu, NO_ANCHOR, toBody } from '$lib/menu';
@@ -416,6 +424,26 @@
 			>
 				<HugeiconsIcon icon={PreferenceVerticalIcon} class="h-4 w-4" /> {t('dialogs.tempo_pitch.title')}
 			</button>
+		{/if}
+		<!-- Download for offline (download.rs): the file then plays wherever the song is played. -->
+		{#if !isLocal}
+			{#if downloaded.has(song.video_id)}
+				<button
+					class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
+					onclick={(e) => run(e, () => removeSongDownload(song))}
+				>
+					<HugeiconsIcon icon={Delete02Icon} class="h-4 w-4" /> Remove download
+				</button>
+			{:else}
+				<button
+					class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10 disabled:pointer-events-none disabled:opacity-50"
+					disabled={downloadingSongs.has(song.video_id)}
+					onclick={(e) => run(e, () => downloadSong(song))}
+				>
+					<HugeiconsIcon icon={Download04Icon} class="h-4 w-4" />
+					{downloadingSongs.has(song.video_id) ? 'Downloading…' : 'Download'}
+				</button>
+			{/if}
 		{/if}
 		<!-- Always here, including the player bar at full width where the + button is right there:
 		     people look for this in the menu and miss the icon. -->

@@ -1057,6 +1057,21 @@ export const albumDownloadStatus = (id: string) =>
 export const removeAlbumDownload = (id: string) => invoke<void>('remove_album_download', { id });
 /** Downloaded albums' saved covers: `key` is the online image (size suffix cut), `path` the file. */
 export const offlineCovers = () => invoke<{ key: string; path: string }[]>('offline_covers');
+/** A single song's download finishing (`ok` false with `error` when it failed). */
+export interface SongDownload {
+	videoId: string;
+	title: string;
+	finished: boolean;
+	ok: boolean;
+	error?: string | null;
+}
+export const downloadSong = (item: SongItem) => invoke<void>('download_song', { item });
+export const removeSongDownload = (videoId: string) =>
+	invoke<void>('remove_song_download', { videoId });
+export const downloadedIds = () => invoke<string[]>('downloaded_ids');
+export const offlineSongs = () => invoke<SongItem[]>('offline_songs');
+export const onSongDownload = (cb: (p: SongDownload) => void): Promise<UnlistenFn> =>
+	listen<SongDownload>('song-download', (e) => cb(e.payload));
 export const onAlbumDownload = (cb: (p: AlbumDownload) => void): Promise<UnlistenFn> =>
 	listen<AlbumDownload>('album-download', (e) => cb(e.payload));
 

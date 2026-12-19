@@ -9,7 +9,7 @@
 //! Fetching uses the same resolver as playback and the same bounded range requests as the audio
 //! proxy (an open-ended GET is throttled to roughly realtime, see audioproxy.rs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -117,19 +117,8 @@ pub fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
     }
     let Some(file) = album_file(app, id) else { return Ok(()) };
     let Some(page) = saved_album(app, id) else { return Ok(()) };
-    let mut keep: std::collections::HashSet<String> = Default::default();
-    if let Some(dir) = file.parent() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.path() == file {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(entry.path()) {
-                if let Ok(other) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    keep.extend(saved_video_ids(&other));
-                }
-            }
-        }
-    }
+    let mut keep = album_held_ids(app, Some(&file));
+    keep.extend(saved_songs(app).into_iter().map(|s| s.video_id));
     for vid in saved_video_ids(&page) {
         if keep.contains(&vid) {
             continue;
@@ -142,6 +131,188 @@ pub fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(cover);
     }
     std::fs::remove_file(&file).map_err(|e| e.to_string())
+}
+
+/// Every track a downloaded album holds, leaving out the album saved at `except`.
+fn album_held_ids(app: &tauri::AppHandle, except: Option<&Path>) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Some(dir) = root(app).map(|d| d.join("albums")) else { return ids };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if Some(entry.path().as_path()) == except {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+            if let Ok(page) = serde_json::from_str::<serde_json::Value>(&raw) {
+                ids.extend(saved_video_ids(&page));
+            }
+        }
+    }
+    ids
+}
+
+// --- single songs ---------------------------------------------------------------------------
+//
+// A song downloaded on its own sits in the same folder as album tracks, keyed the same way, so
+// playback treats it the same: `resolve` finds the file wherever the song is played from. The
+// list of them (`songs.json`) is what Library ▸ Songs shows when YouTube can't be reached, and
+// what keeps an album's removal from deleting a song that was also downloaded by itself.
+
+/// Serializes writes to `songs.json`.
+fn songs_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
+/// Songs being fetched right now, so a second click doesn't start a second fetch.
+fn songs_running() -> &'static Mutex<HashSet<String>> {
+    static RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+fn songs_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    root(app).map(|d| d.join("songs.json"))
+}
+
+/// The songs downloaded on their own, newest first.
+pub fn saved_songs(app: &tauri::AppHandle) -> Vec<SongItem> {
+    songs_file(app)
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_songs(app: &tauri::AppHandle, songs: &[SongItem]) -> Result<(), String> {
+    let file = songs_file(app).ok_or("no data folder")?;
+    let json = serde_json::to_string(songs).map_err(|e| e.to_string())?;
+    std::fs::write(file, json).map_err(|e| e.to_string())
+}
+
+/// What `song-download` events carry.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SongProgress {
+    pub video_id: String,
+    pub title: String,
+    pub finished: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Start downloading one song in the background. Progress arrives as `song-download` events.
+pub fn start_song(state: Arc<AppState>, item: SongItem) -> Result<(), String> {
+    if !safe_id(&item.video_id) {
+        return Err("This song can't be downloaded".into());
+    }
+    if !songs_running().lock().map_err(|e| e.to_string())?.insert(item.video_id.clone()) {
+        return Err("This song is already downloading".into());
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = song_run(&state, &item).await;
+        if let Ok(mut set) = songs_running().lock() {
+            set.remove(&item.video_id);
+        }
+        if let Err(e) = &result {
+            tracing::warn!(video_id = %item.video_id, error = %e, "song download failed");
+        }
+        let _ = state.app.emit(
+            "song-download",
+            SongProgress {
+                video_id: item.video_id.clone(),
+                title: item.title.clone(),
+                finished: true,
+                ok: result.is_ok(),
+                error: result.err(),
+            },
+        );
+    });
+    Ok(())
+}
+
+async fn song_run(state: &Arc<AppState>, item: &SongItem) -> Result<(), String> {
+    let dir = root(&state.app).ok_or("no data folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    download_track(state, item, &dir).await?;
+    // Its artwork, kept under the song's own id. Best effort: the song plays without it.
+    if let (Some(url), Some(file)) =
+        (item.thumbnail.as_deref(), cover_file(&state.app, &item.video_id))
+    {
+        if !file.is_file() {
+            if let Ok(bytes) = fetch_all(&crate::media::cover_url(url)).await {
+                if std::fs::create_dir_all(dir.join("covers")).is_ok() {
+                    let _ = std::fs::write(&file, bytes);
+                    let _ =
+                        state.app.asset_protocol_scope().allow_directory(dir.join("covers"), false);
+                }
+            }
+        }
+    }
+    let _guard = songs_lock().lock().map_err(|e| e.to_string())?;
+    let mut songs = saved_songs(&state.app);
+    songs.retain(|s| s.video_id != item.video_id);
+    songs.insert(0, item.clone());
+    write_songs(&state.app, &songs)
+}
+
+/// Forget a song downloaded on its own, and delete its file unless a downloaded album holds it.
+pub fn remove_song(app: &tauri::AppHandle, video_id: &str) -> Result<(), String> {
+    let _guard = songs_lock().lock().map_err(|e| e.to_string())?;
+    let mut songs = saved_songs(app);
+    songs.retain(|s| s.video_id != video_id);
+    write_songs(app, &songs)?;
+    if let Some(cover) = cover_file(app, video_id) {
+        let _ = std::fs::remove_file(cover);
+    }
+    if !album_held_ids(app, None).contains(video_id) {
+        if let Some(p) = offline_path(app, video_id) {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Every song on disk, whether downloaded alone or with an album: what the UI marks as downloaded.
+pub fn downloaded_ids(app: &tauri::AppHandle) -> Vec<String> {
+    let Some(dir) = root(app) else { return Vec::new() };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let ext = path.extension()?.to_str()?;
+            if !EXTS.contains(&ext) {
+                return None;
+            }
+            path.file_stem()?.to_str().filter(|s| safe_id(s)).map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Everything playable offline as one list: songs downloaded alone first, then album tracks.
+pub fn offline_songs(app: &tauri::AppHandle) -> Vec<SongItem> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<SongItem> = Vec::new();
+    let singles = saved_songs(app);
+    let albums = root(app)
+        .map(|d| d.join("albums"))
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .flat_map(|page| {
+            page.get("items")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<SongItem>>(v).ok())
+                .unwrap_or_default()
+        });
+    for song in singles.into_iter().chain(albums) {
+        if offline_path(app, &song.video_id).is_some() && seen.insert(song.video_id.clone()) {
+            out.push(song);
+        }
+    }
+    out
 }
 
 fn cover_file(app: &tauri::AppHandle, id: &str) -> Option<PathBuf> {
@@ -187,6 +358,18 @@ pub fn offline_covers(app: &tauri::AppHandle) -> Vec<OfflineCover> {
                 out.push(OfflineCover { key: cover_key(t).to_owned(), path: cover.clone() });
             }
         }
+    }
+    // Songs downloaded on their own, each under its own id.
+    for song in saved_songs(app) {
+        let (Some(url), Some(cover)) =
+            (song.thumbnail.as_deref(), cover_file(app, &song.video_id).filter(|c| c.is_file()))
+        else {
+            continue;
+        };
+        out.push(OfflineCover {
+            key: cover_key(url).to_owned(),
+            path: cover.to_string_lossy().to_string(),
+        });
     }
     out
 }
