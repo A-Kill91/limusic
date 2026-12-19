@@ -70,6 +70,7 @@
 	import { initErrorLog } from '$lib/errlog';
 	import { loadOfflineCovers } from '$lib/offlinecovers';
 	import { initDownloads } from '$lib/downloads.svelte';
+	import NowPlayingSide from '$lib/components/NowPlayingSide.svelte';
 	import {
 		updateState,
 		availableMessage,
@@ -142,6 +143,11 @@
 	// other (opening one closes the other) and everything that offsets for "the lyrics panel" counts
 	// either as that one slot.
 	let queueOpen = $state(false);
+	// The Now playing side panel (NowPlayingSide): remembered across launches.
+	let sideOpen = $state(browser && localStorage.getItem('nowPlayingSide') === '1');
+	$effect(() => {
+		localStorage.setItem('nowPlayingSide', sideOpen ? '1' : '0');
+	});
 	let lyricsOpen = $state(false);
 	let commentsOpen = $state(false);
 	// Two ways the now-playing view and these panels can divide the same two buttons, picked in
@@ -362,6 +368,10 @@
 					{@render children()}
 				{/key}
 			</main>
+			<!-- Docked, not floating: a column of its own, so the page narrows to make room. -->
+			{#if sideOpen && playback.now && !np.open}<NowPlayingSide
+					onClose={() => (sideOpen = false)}
+				/>{/if}
 			<!-- Always mounted, unlike the player view below it: it owns the one <video> element, which
 			     has to keep playing while the view is closed. It renders nothing but a zero-sized
 			     parking container until the view borrows the picture. Not on Linux, where mpv draws the
@@ -405,6 +415,8 @@
 						}
 					}}
 					commentsOpen={tabbed ? np.tab === 'comments' : commentsOpen}
+					onToggleSide={() => (sideOpen = !sideOpen)}
+					{sideOpen}
 				/>
 			</div>
 		{/if}

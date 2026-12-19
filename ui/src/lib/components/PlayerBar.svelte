@@ -8,6 +8,7 @@
 		RepeatIcon,
 		RepeatOne01Icon,
 		Queue01Icon,
+		LayoutRightIcon,
 		Comment01Icon,
 		Mic01Icon,
 		VolumeHighIcon,
@@ -60,7 +61,9 @@
 		onToggleLyrics,
 		lyricsOpen,
 		onToggleComments,
-		commentsOpen
+		commentsOpen,
+		onToggleSide,
+		sideOpen = false
 	}: {
 		onToggleQueue: () => void;
 		queueOpen: boolean;
@@ -68,6 +71,9 @@
 		lyricsOpen: boolean;
 		onToggleComments: () => void;
 		commentsOpen: boolean;
+		/** The Now playing side panel (NowPlayingSide). */
+		onToggleSide?: () => void;
+		sideOpen?: boolean;
 	} = $props();
 
 	// Pop the heart once when the user favourites (not when un-favouriting). Reset on animation end
@@ -530,6 +536,19 @@
 			>
 				<HugeiconsIcon icon={Queue01Icon} class="h-5 w-5" />
 			</Button>
+			<!-- The side panel docks at lg+ only (NowPlayingSide), so the button does too. -->
+			{#if onToggleSide && !np.open}
+				<Button
+					variant={sideOpen ? 'secondary' : 'ghost'}
+					size="icon-sm"
+					class="hidden lg:inline-flex"
+					onclick={onToggleSide}
+					aria-label={sideOpen ? 'Hide Now playing panel' : 'Show Now playing panel'}
+					title="Now playing panel"
+				>
+					<HugeiconsIcon icon={LayoutRightIcon} class="h-5 w-5" />
+				</Button>
+			{/if}
 			<!-- The keyboard (and discoverable) way in and out of the now-playing view; clicking the
 			     bar's empty space does the same thing. -->
 			<Button
